@@ -1,7 +1,8 @@
 import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 
-import { createClient, type Client } from '@libsql/client';
+import { createClient as createHttpClient, type Client } from '@libsql/client/http';
 
 export const DEFAULT_DB_PATH = join(process.cwd(), 'data', 'media-content.db');
 
@@ -80,10 +81,12 @@ function resolveDbUrl(pathOrUrl?: string): string {
 
 export function openDatabase(pathOrUrl?: string, authToken: string | undefined = process.env.TURSO_AUTH_TOKEN): Client {
   const url = resolveDbUrl(pathOrUrl);
-  return createClient({
-    url,
-    ...(authToken && !url.startsWith('file:') && url !== ':memory:' ? { authToken } : {}),
-  });
+  if (/^(libsql|https?|wss?):/i.test(url)) {
+    return createHttpClient({ url, authToken });
+  }
+  const require = createRequire(import.meta.url);
+  const { createClient } = require('@libsql/client') as typeof import('@libsql/client');
+  return createClient({ url });
 }
 
 export async function ensureSchema(db: Client): Promise<void> {
