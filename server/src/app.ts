@@ -36,7 +36,6 @@ import type { ZodError } from 'zod';
 
 import { ensureSchema, openDatabase } from './db/database';
 import { createStore } from './db/store';
-import { DEFAULT_IMAGE_DIR } from './images';
 import { AppError, ConflictError, NotFoundError, RateLimitError, UpstreamError, ValidationError } from './lib/errors';
 import { createLimiter, withRetry } from './lib/limit';
 import { log } from './lib/log';
@@ -156,7 +155,9 @@ export function createApp(options: AppOptions) {
     );
     next();
   });
-  app.use('/api/images', express.static(options.imageDir ?? DEFAULT_IMAGE_DIR));
+  if (options.imageDir) {
+    app.use('/api/images', express.static(options.imageDir));
+  }
 
   app.get(
     '/api/health',
@@ -272,8 +273,9 @@ export function createApp(options: AppOptions) {
     })
   );
 
-  const imageRoot = options.imageDir ?? DEFAULT_IMAGE_DIR;
+  const imageRoot = options.imageDir;
   const unlinkServed = async (urls: string[]) => {
+    if (!imageRoot) return;
     for (const url of urls) {
       if (!url.startsWith('/api/images/')) continue;
       const file = basename(url);
