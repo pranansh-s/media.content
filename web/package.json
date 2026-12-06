@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@clerk/nextjs": "^7.5.12",
+    "@media-content/server": "workspace:*",
     "@media-content/shared": "workspace:*",
     "@tiptap/react": "^3.27.1",
     "@tiptap/starter-kit": "^3.27.1",

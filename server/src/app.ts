@@ -30,11 +30,11 @@ import type {
   TextChannel,
   TextRevision,
 } from '@media-content/shared';
-import type { Database } from 'better-sqlite3';
+import type { Client } from '@libsql/client';
 import type { NextFunction, Request, Response } from 'express';
 import type { ZodError } from 'zod';
 
-import { openDatabase } from './db/database';
+import { ensureSchema, openDatabase } from './db/database';
 import { createStore } from './db/store';
 import { DEFAULT_IMAGE_DIR } from './images';
 import { AppError, ConflictError, NotFoundError, RateLimitError, UpstreamError, ValidationError } from './lib/errors';
@@ -47,7 +47,7 @@ import { ingestBrand, ingestRevision, retrieve } from './rag/knowledge';
 
 export interface AppOptions {
   provider: ContentProvider;
-  db?: Database;
+  db?: Client;
   concurrency?: number;
   embedder?: Embedder | null;
   planner?: (args: {
@@ -115,8 +115,20 @@ export function createApp(options: AppOptions) {
   const provider = options.provider;
   const db = options.db ?? openDatabase();
   const store = createStore(db);
-  store.seedDefaultBrand();
-  store.reconcileStuckStatuses();
+  let readyPromise: Promise<void> | null = null;
+  const ensureReady = () => {
+    if (!readyPromise) {
+      readyPromise = (async () => {
+        await ensureSchema(db);
+        await store.seedDefaultBrand();
+        await store.reconcileStuckStatuses();
+      })().catch(err => {
+        readyPromise = null;
+        throw err;
+      });
+    }
+    return readyPromise;
+  };
   const embedder = options.embedder !== undefined ? options.embedder : createEmbedderFromEnv();
   const planner = options.planner ?? ((args: Parameters<typeof generateCampaignPlan>[0]) => generateCampaignPlan(args));
   const concurrency = options.concurrency ?? (Number(process.env.GEMINI_CONCURRENCY) || 2);
@@ -146,48 +158,70 @@ export function createApp(options: AppOptions) {
   });
   app.use('/api/images', express.static(options.imageDir ?? DEFAULT_IMAGE_DIR));
 
-  app.get('/api/health', (_req, res) => {
-    try {
-      db.prepare('SELECT 1').get();
-      res.json({ status: 'ok' });
-    } catch {
-      res.status(503).json({ status: 'unavailable' });
-    }
-  });
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      try {
+        await db.execute('SELECT 1');
+        res.json({ status: 'ok' });
+      } catch {
+        res.status(503).json({ status: 'unavailable' });
+      }
+    })
+  );
 
-  app.get('/api/brands', (_req, res) => {
-    res.json({ brands: store.listBrands() });
-  });
+  app.use(
+    asyncHandler(async (_req, _res, next) => {
+      await ensureReady();
+      next();
+    })
+  );
 
-  app.post('/api/brands', (req, res) => {
-    const parsed = createBrandRequestSchema.safeParse(req.body);
-    if (!parsed.success) throw zodToValidation(parsed.error);
-    const brand = store.createBrand(parsed.data);
-    void ingestBrand(store, brand, embedder).catch(err => log.warn({ err }, 'rag ingest failed'));
-    res.status(201).json({ brand });
-  });
+  app.get(
+    '/api/brands',
+    asyncHandler(async (_req, res) => {
+      res.json({ brands: await store.listBrands() });
+    })
+  );
 
-  app.get('/api/brands/:id', (req, res) => {
-    const brand = store.getBrand(req.params.id);
-    if (!brand) throw new NotFoundError('Brand not found');
-    res.json({ brand });
-  });
+  app.post(
+    '/api/brands',
+    asyncHandler(async (req, res) => {
+      const parsed = createBrandRequestSchema.safeParse(req.body);
+      if (!parsed.success) throw zodToValidation(parsed.error);
+      const brand = await store.createBrand(parsed.data);
+      await ingestBrand(store, brand, embedder).catch(err => log.warn({ err }, 'rag ingest failed'));
+      res.status(201).json({ brand });
+    })
+  );
 
-  app.put('/api/brands/:id', (req, res) => {
-    const parsed = updateBrandRequestSchema.safeParse(req.body);
-    if (!parsed.success) throw zodToValidation(parsed.error);
-    const brand = store.updateBrand(req.params.id, parsed.data);
-    if (!brand) throw new NotFoundError('Brand not found');
-    void ingestBrand(store, brand, embedder).catch(err => log.warn({ err }, 'rag ingest failed'));
-    res.json({ brand });
-  });
+  app.get(
+    '/api/brands/:id',
+    asyncHandler(async (req, res) => {
+      const brand = await store.getBrand(String(req.params.id));
+      if (!brand) throw new NotFoundError('Brand not found');
+      res.json({ brand });
+    })
+  );
+
+  app.put(
+    '/api/brands/:id',
+    asyncHandler(async (req, res) => {
+      const parsed = updateBrandRequestSchema.safeParse(req.body);
+      if (!parsed.success) throw zodToValidation(parsed.error);
+      const brand = await store.updateBrand(String(req.params.id), parsed.data);
+      if (!brand) throw new NotFoundError('Brand not found');
+      await ingestBrand(store, brand, embedder).catch(err => log.warn({ err }, 'rag ingest failed'));
+      res.json({ brand });
+    })
+  );
 
   app.delete(
     '/api/brands/:id',
     asyncHandler(async (req, res) => {
       const brandId = String(req.params.id);
-      const urls = store.listImageUrlsForBrand(brandId);
-      const outcome = store.deleteBrand(brandId);
+      const urls = await store.listImageUrlsForBrand(brandId);
+      const outcome = await store.deleteBrand(brandId);
       if (outcome === 'not_found') throw new NotFoundError('Brand not found');
       if (outcome === 'last_brand') throw new ConflictError('Cannot delete the last brand');
       await unlinkServed(urls);
@@ -195,38 +229,48 @@ export function createApp(options: AppOptions) {
     })
   );
 
-  app.get('/api/brands/:id/campaigns', (req, res) => {
-    if (!store.getBrand(req.params.id)) throw new NotFoundError('Brand not found');
-    const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
-    res.json({ campaigns: store.listCampaigns(req.params.id, q || undefined) });
-  });
+  app.get(
+    '/api/brands/:id/campaigns',
+    asyncHandler(async (req, res) => {
+      const brandId = String(req.params.id);
+      if (!(await store.getBrand(brandId))) throw new NotFoundError('Brand not found');
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+      res.json({ campaigns: await store.listCampaigns(brandId, q || undefined) });
+    })
+  );
 
-  app.get('/api/campaigns/:id', (req, res) => {
-    const campaign = store.getCampaign(req.params.id);
-    if (!campaign) throw new NotFoundError('Campaign not found');
-    res.json({ campaign });
-  });
+  app.get(
+    '/api/campaigns/:id',
+    asyncHandler(async (req, res) => {
+      const campaign = await store.getCampaign(String(req.params.id));
+      if (!campaign) throw new NotFoundError('Campaign not found');
+      res.json({ campaign });
+    })
+  );
 
-  app.get('/api/campaigns/:id/export', (req, res) => {
-    const campaign = store.getCampaign(req.params.id);
-    if (!campaign) throw new NotFoundError('Campaign not found');
-    res.json({
-      campaignId: campaign.id,
-      prompt: campaign.prompt,
-      createdAt: campaign.createdAt,
-      assets: campaign.assets.map(asset => {
-        const latest = asset.revisions.at(-1);
-        return asset.kind === 'text'
-          ? { channel: asset.channel, kind: 'text' as const, body: latest && 'body' in latest ? latest.body : '' }
-          : {
-              channel: asset.channel,
-              kind: 'image' as const,
-              url: latest && 'url' in latest ? latest.url : '',
-              alt: latest && 'alt' in latest ? latest.alt : '',
-            };
-      }),
-    });
-  });
+  app.get(
+    '/api/campaigns/:id/export',
+    asyncHandler(async (req, res) => {
+      const campaign = await store.getCampaign(String(req.params.id));
+      if (!campaign) throw new NotFoundError('Campaign not found');
+      res.json({
+        campaignId: campaign.id,
+        prompt: campaign.prompt,
+        createdAt: campaign.createdAt,
+        assets: campaign.assets.map(asset => {
+          const latest = asset.revisions.at(-1);
+          return asset.kind === 'text'
+            ? { channel: asset.channel, kind: 'text' as const, body: latest && 'body' in latest ? latest.body : '' }
+            : {
+                channel: asset.channel,
+                kind: 'image' as const,
+                url: latest && 'url' in latest ? latest.url : '',
+                alt: latest && 'alt' in latest ? latest.alt : '',
+              };
+        }),
+      });
+    })
+  );
 
   const imageRoot = options.imageDir ?? DEFAULT_IMAGE_DIR;
   const unlinkServed = async (urls: string[]) => {
@@ -242,8 +286,8 @@ export function createApp(options: AppOptions) {
     '/api/campaigns/:id',
     asyncHandler(async (req, res) => {
       const campaignId = String(req.params.id);
-      const urls = store.listImageUrlsForCampaign(campaignId);
-      const removed = store.deleteCampaign(campaignId);
+      const urls = await store.listImageUrlsForCampaign(campaignId);
+      const removed = await store.deleteCampaign(campaignId);
       if (!removed) throw new NotFoundError('Campaign not found');
       await unlinkServed(urls);
       res.status(204).end();
@@ -253,7 +297,7 @@ export function createApp(options: AppOptions) {
   app.post(
     '/api/brands/:id/campaigns',
     asyncHandler(async (req, res) => {
-      const brand = store.getBrand(String(req.params.id));
+      const brand = await store.getBrand(String(req.params.id));
       if (!brand) throw new NotFoundError('Brand not found');
       const parsed = createCampaignRequestSchema.safeParse(req.body);
       if (!parsed.success) throw zodToValidation(parsed.error);
@@ -265,7 +309,7 @@ export function createApp(options: AppOptions) {
         for (const [k, v] of idempotencyCache) if (v.expiresAt < now) idempotencyCache.delete(k);
         const cached = idempotencyCache.get(cacheKey);
         if (cached) {
-          const existing = store.getCampaign(cached.campaignId);
+          const existing = await store.getCampaign(cached.campaignId);
           if (!existing) throw new ConflictError('A campaign with this Idempotency-Key is already being created');
           res.setHeader('Content-Type', 'text/event-stream');
           res.setHeader('Cache-Control', 'no-cache');
@@ -289,10 +333,12 @@ export function createApp(options: AppOptions) {
       res.on('close', () => {
         if (!res.writableEnded) {
           controller.abort();
-          if (store.getCampaign(campaignId)) {
-            store.failInFlightAssets(campaignId);
-            store.setCampaignStatus(campaignId, 'failed');
-          }
+          void (async () => {
+            if (await store.getCampaign(campaignId)) {
+              await store.failInFlightAssets(campaignId);
+              await store.setCampaignStatus(campaignId, 'failed');
+            }
+          })().catch(err => log.warn({ err, campaignId }, 'disconnect cleanup failed'));
         }
       });
       const signal = controller.signal;
@@ -322,7 +368,7 @@ export function createApp(options: AppOptions) {
           assets: channels.map(channel => pendingAsset(campaignId, channel)),
           createdAt: new Date().toISOString(),
         };
-        store.insertCampaign(campaign, style);
+        await store.insertCampaign(campaign, style);
         sendEvent(res, { type: 'campaign', campaign });
 
         const limit = createLimiter(concurrency);
@@ -330,10 +376,10 @@ export function createApp(options: AppOptions) {
           campaign.assets.map(asset =>
             limit(async () => {
               if (signal.aborted) {
-                store.updateAssetStatus(asset.id, 'failed');
+                await store.updateAssetStatus(asset.id, 'failed');
                 return;
               }
-              store.updateAssetStatus(asset.id, 'generating');
+              await store.updateAssetStatus(asset.id, 'generating');
               sendEvent(res, { type: 'asset', asset: { ...asset, status: 'generating' } });
               try {
                 let completed: Asset;
@@ -341,17 +387,17 @@ export function createApp(options: AppOptions) {
                   const body = await withRetry(() =>
                     provider.generateText({ channel: asset.channel, prompt, brand, style, plan, evidence, signal })
                   );
-                  store.updateAssetStatus(asset.id, 'complete');
-                  completed = store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), body });
-                  void ingestRevision(store, brand.id, asset.channel, body, embedder).catch(err =>
+                  await store.updateAssetStatus(asset.id, 'complete');
+                  completed = await store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), body });
+                  await ingestRevision(store, brand.id, asset.channel, body, embedder).catch(err =>
                     log.warn({ err }, 'rag ingest failed')
                   );
                 } else {
                   const image = await withRetry(() =>
                     provider.generateImage({ channel: asset.channel, prompt, brand, signal })
                   );
-                  store.updateAssetStatus(asset.id, 'complete');
-                  completed = store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), ...image });
+                  await store.updateAssetStatus(asset.id, 'complete');
+                  completed = await store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), ...image });
                 }
                 sendEvent(res, { type: 'asset', asset: completed });
               } catch (error) {
@@ -359,7 +405,7 @@ export function createApp(options: AppOptions) {
                   { err: error, campaignId, assetId: asset.id, channel: asset.channel },
                   'asset generation failed'
                 );
-                store.updateAssetStatus(asset.id, 'failed');
+                await store.updateAssetStatus(asset.id, 'failed');
                 sendEvent(res, {
                   type: 'asset',
                   asset: { ...asset, status: 'failed' },
@@ -370,17 +416,17 @@ export function createApp(options: AppOptions) {
           )
         );
 
-        const generated = store.getCampaign(campaignId);
+        const generated = await store.getCampaign(campaignId);
         const anyComplete = generated?.assets.some(asset => asset.status === 'complete') ?? false;
         const status = signal.aborted || !anyComplete ? 'failed' : 'complete';
-        store.setCampaignStatus(campaignId, status);
+        await store.setCampaignStatus(campaignId, status);
         if (generated) sendEvent(res, { type: 'campaign', campaign: { ...generated, status } });
         sendEvent(res, { type: 'done' });
       } catch (error) {
         log.error({ err: error, campaignId }, 'campaign generation failed');
-        if (store.getCampaign(campaignId)) {
-          store.failInFlightAssets(campaignId);
-          store.setCampaignStatus(campaignId, 'failed');
+        if (await store.getCampaign(campaignId)) {
+          await store.failInFlightAssets(campaignId);
+          await store.setCampaignStatus(campaignId, 'failed');
         } else if (cacheKey) {
           idempotencyCache.delete(cacheKey);
         }
@@ -397,7 +443,7 @@ export function createApp(options: AppOptions) {
     asyncHandler(async (req, res) => {
       const parsed = refineAssetRequestSchema.safeParse(req.body);
       if (!parsed.success) throw zodToValidation(parsed.error);
-      const context = store.getAssetContext(String(req.params.id));
+      const context = await store.getAssetContext(String(req.params.id));
       if (!context) throw new NotFoundError('Asset not found');
       if (context.asset.status !== 'complete') {
         throw new ConflictError('Asset is not ready to refine');
@@ -420,12 +466,12 @@ export function createApp(options: AppOptions) {
               refinementPrompt,
             })
           );
-          updated = store.appendRevision(asset.id, { ...revisionBase(refinementPrompt, 'refined'), body });
+          updated = await store.appendRevision(asset.id, { ...revisionBase(refinementPrompt, 'refined'), body });
         } else {
           const image = await withRetry(() =>
             provider.generateImage({ channel: asset.channel, prompt: campaign.prompt, brand, refinementPrompt })
           );
-          updated = store.appendRevision(asset.id, { ...revisionBase(refinementPrompt, 'refined'), ...image });
+          updated = await store.appendRevision(asset.id, { ...revisionBase(refinementPrompt, 'refined'), ...image });
         }
         res.json({ asset: updated });
       } catch (error) {
@@ -438,7 +484,7 @@ export function createApp(options: AppOptions) {
   app.post(
     '/api/assets/:id/regenerate',
     asyncHandler(async (req, res) => {
-      const context = store.getAssetContext(String(req.params.id));
+      const context = await store.getAssetContext(String(req.params.id));
       if (!context) throw new NotFoundError('Asset not found');
       if (context.asset.status !== 'complete' && context.asset.status !== 'failed') {
         throw new ConflictError('Asset is not ready to regenerate');
@@ -459,14 +505,14 @@ export function createApp(options: AppOptions) {
               evidence,
             })
           );
-          store.updateAssetStatus(asset.id, 'complete');
-          updated = store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), body });
+          await store.updateAssetStatus(asset.id, 'complete');
+          updated = await store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), body });
         } else {
           const image = await withRetry(() =>
             provider.generateImage({ channel: asset.channel, prompt: campaign.prompt, brand })
           );
-          store.updateAssetStatus(asset.id, 'complete');
-          updated = store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), ...image });
+          await store.updateAssetStatus(asset.id, 'complete');
+          updated = await store.appendRevision(asset.id, { ...revisionBase(null, 'generated'), ...image });
         }
         res.json({ asset: updated });
       } catch (error) {
@@ -476,39 +522,47 @@ export function createApp(options: AppOptions) {
     })
   );
 
-  app.post('/api/assets/:id/revisions/:revisionId/restore', (req, res) => {
-    const context = store.getAssetContext(req.params.id);
-    if (!context) throw new NotFoundError('Asset not found');
-    const source = store.getRevision(req.params.id, req.params.revisionId);
-    if (!source) throw new NotFoundError('Revision not found');
-    const updated =
-      source.kind === 'text' && 'body' in source
-        ? store.appendRevision(context.asset.id, { ...revisionBase(null, 'manual'), body: source.body })
-        : source.kind === 'image' && 'url' in source
-          ? store.appendRevision(context.asset.id, {
-              ...revisionBase(null, 'refined'),
-              url: source.url,
-              alt: source.alt,
-            })
-          : null;
-    if (!updated) throw new ValidationError('Revision cannot be restored');
-    res.json({ asset: updated });
-  });
+  app.post(
+    '/api/assets/:id/revisions/:revisionId/restore',
+    asyncHandler(async (req, res) => {
+      const assetId = String(req.params.id);
+      const revisionId = String(req.params.revisionId);
+      const context = await store.getAssetContext(assetId);
+      if (!context) throw new NotFoundError('Asset not found');
+      const source = await store.getRevision(assetId, revisionId);
+      if (!source) throw new NotFoundError('Revision not found');
+      const updated =
+        source.kind === 'text' && 'body' in source
+          ? await store.appendRevision(context.asset.id, { ...revisionBase(null, 'manual'), body: source.body })
+          : source.kind === 'image' && 'url' in source
+            ? await store.appendRevision(context.asset.id, {
+                ...revisionBase(null, 'refined'),
+                url: source.url,
+                alt: source.alt,
+              })
+            : null;
+      if (!updated) throw new ValidationError('Revision cannot be restored');
+      res.json({ asset: updated });
+    })
+  );
 
-  app.post('/api/assets/:id/revisions', (req, res) => {
-    const parsed = saveRevisionRequestSchema.safeParse(req.body);
-    if (!parsed.success) throw zodToValidation(parsed.error);
-    const context = store.getAssetContext(req.params.id);
-    if (!context) throw new NotFoundError('Asset not found');
-    if (context.asset.kind !== 'text') throw new ValidationError('Only text assets accept manual edits');
-    if (context.asset.status !== 'complete') throw new ConflictError('Asset is not ready for manual edits');
+  app.post(
+    '/api/assets/:id/revisions',
+    asyncHandler(async (req, res) => {
+      const parsed = saveRevisionRequestSchema.safeParse(req.body);
+      if (!parsed.success) throw zodToValidation(parsed.error);
+      const context = await store.getAssetContext(String(req.params.id));
+      if (!context) throw new NotFoundError('Asset not found');
+      if (context.asset.kind !== 'text') throw new ValidationError('Only text assets accept manual edits');
+      if (context.asset.status !== 'complete') throw new ConflictError('Asset is not ready for manual edits');
 
-    const updated = store.appendRevision(context.asset.id, {
-      ...revisionBase(null, 'manual'),
-      body: parsed.data.body,
-    });
-    res.json({ asset: updated });
-  });
+      const updated = await store.appendRevision(context.asset.id, {
+        ...revisionBase(null, 'manual'),
+        body: parsed.data.body,
+      });
+      res.json({ asset: updated });
+    })
+  );
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;

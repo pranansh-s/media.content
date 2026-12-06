@@ -43,12 +43,12 @@ export async function ingestBrand(
     throw new Error(`Embedder returned ${embeddings.length} embeddings for ${texts.length} inputs`);
   }
 
-  store.replaceChunks(
+  await store.replaceChunks(
     brand.id,
     'references',
     referenceChunks.map((text, index) => ({ ref: null, text, embedding: embeddings[index]! }))
   );
-  store.replaceChunks(
+  await store.replaceChunks(
     brand.id,
     'url',
     urlChunks.map((chunk, index) => ({
@@ -68,11 +68,11 @@ export async function ingestRevision(
   cap = REVISION_CHUNK_CAP
 ): Promise<void> {
   if (!embedder) return;
-  if (store.countChunks(brandId, 'revision') >= cap) return;
+  if ((await store.countChunks(brandId, 'revision')) >= cap) return;
   const text = body.slice(0, 1500);
   const [embedding] = await embedder([text]);
   if (!embedding) return;
-  store.appendChunkIfUnderCap(brandId, 'revision', channel, text, embedding, cap);
+  await store.appendChunkIfUnderCap(brandId, 'revision', channel, text, embedding, cap);
 }
 
 export async function retrieve(
@@ -83,7 +83,7 @@ export async function retrieve(
   k = 6
 ): Promise<string[]> {
   if (!embedder) return [];
-  const chunks = store.listChunks(brandId);
+  const chunks = await store.listChunks(brandId);
   if (chunks.length === 0) return [];
   let queryEmbedding: Float32Array | undefined;
   try {

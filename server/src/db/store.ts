@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import type { Client, Row } from '@libsql/client';
 import type {
   Asset,
   AssetStatus,
@@ -17,7 +18,6 @@ import type {
   TextRevision,
   UpdateBrandRequest,
 } from '@media-content/shared';
-import type { Database } from 'better-sqlite3';
 
 import { DEFAULT_BRAND } from '../fixtures/brand';
 
@@ -45,377 +45,402 @@ export interface AssetContext {
 
 export type Store = ReturnType<typeof createStore>;
 
-interface BrandRow {
-  id: string;
-  name: string;
-  tagline: string | null;
-  writing_style: string | null;
-  references_text: string | null;
-}
-
-interface AssetRow {
-  id: string;
-  campaign_id: string;
-  kind: 'text' | 'image';
-  channel: GeneratableChannel;
-  status: AssetStatus;
-}
-
-interface RevisionRow {
-  id: string;
-  created_at: string;
-  prompt: string | null;
-  source: 'generated' | 'refined' | 'manual';
-  body: string | null;
-  url: string | null;
-  alt: string | null;
-}
-
-interface CampaignRow {
-  id: string;
-  brand_id: string;
-  prompt: string;
-  style_id: StyleId | null;
-  style_text: string | null;
-  plan_json: string | null;
-  channels: string;
-  status: CampaignStatus;
-  created_at: string;
-}
-
-function toBrand(row: BrandRow): Brand {
+function toBrand(row: Row): Brand {
   return {
-    id: row.id,
-    name: row.name,
-    tagline: row.tagline,
-    writingStyle: row.writing_style,
-    references: row.references_text,
+    id: String(row.id),
+    name: String(row.name),
+    tagline: row.tagline === null ? null : String(row.tagline),
+    writingStyle: row.writing_style === null ? null : String(row.writing_style),
+    references: row.references_text === null ? null : String(row.references_text),
   };
 }
 
-function toRevision(row: RevisionRow, kind: 'text' | 'image'): TextRevision | ImageRevision {
-  const base = { id: row.id, createdAt: row.created_at, prompt: row.prompt, source: row.source };
-  return kind === 'text' ? { ...base, body: row.body ?? '' } : { ...base, url: row.url ?? '', alt: row.alt ?? '' };
+function toRevision(row: Row, kind: 'text' | 'image'): TextRevision | ImageRevision {
+  const base = {
+    id: String(row.id),
+    createdAt: String(row.created_at),
+    prompt: row.prompt === null ? null : String(row.prompt),
+    source: String(row.source) as 'generated' | 'refined' | 'manual',
+  };
+  return kind === 'text'
+    ? { ...base, body: row.body === null ? '' : String(row.body) }
+    : {
+        ...base,
+        url: row.url === null ? '' : String(row.url),
+        alt: row.alt === null ? '' : String(row.alt),
+      };
 }
 
-function toEmbedding(blob: Buffer): Float32Array {
-  return new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+function toEmbedding(blob: unknown): Float32Array {
+  if (blob instanceof ArrayBuffer) return new Float32Array(blob);
+  if (ArrayBuffer.isView(blob)) {
+    return new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+  }
+  throw new Error('Invalid embedding blob');
 }
 
-export function createStore(db: Database) {
-  const insertBrandStmt = db.prepare(
-    'INSERT INTO brands (id, name, tagline, writing_style, references_text, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  );
-  const getBrandStmt = db.prepare('SELECT * FROM brands WHERE id = ?');
-  const listBrandsStmt = db.prepare('SELECT * FROM brands ORDER BY created_at');
-  const updateBrandStmt = db.prepare(
-    'UPDATE brands SET name = ?, tagline = ?, writing_style = ?, references_text = ? WHERE id = ?'
-  );
-  const deleteBrandStmt = db.prepare('DELETE FROM brands WHERE id = ?');
-  const countBrandsStmt = db.prepare('SELECT COUNT(*) AS count FROM brands');
+function toBlobBytes(embedding: Float32Array): Uint8Array {
+  return new Uint8Array(embedding.buffer, embedding.byteOffset, embedding.byteLength);
+}
 
-  const insertCampaignStmt = db.prepare(
-    'INSERT INTO campaigns (id, brand_id, prompt, style_id, style_text, plan_json, channels, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-  );
-  const getCampaignStmt = db.prepare('SELECT * FROM campaigns WHERE id = ?');
-  const listCampaignsStmt = db.prepare('SELECT * FROM campaigns WHERE brand_id = ? ORDER BY created_at DESC');
-  const setCampaignStatusStmt = db.prepare('UPDATE campaigns SET status = ? WHERE id = ?');
-  const setCampaignPlanStmt = db.prepare('UPDATE campaigns SET plan_json = ? WHERE id = ?');
+function toCampaignSummary(row: Row): CampaignSummary {
+  return {
+    id: String(row.id),
+    brandId: String(row.brand_id),
+    prompt: String(row.prompt),
+    styleId: row.style_id === null ? null : (String(row.style_id) as StyleId),
+    plan: row.plan_json ? (JSON.parse(String(row.plan_json)) as CampaignPlan) : null,
+    channels: JSON.parse(String(row.channels)) as GeneratableChannel[],
+    status: String(row.status) as CampaignStatus,
+    createdAt: String(row.created_at),
+  };
+}
 
-  const insertAssetStmt = db.prepare(
-    'INSERT INTO assets (id, campaign_id, kind, channel, status) VALUES (?, ?, ?, ?, ?)'
-  );
-  const getAssetStmt = db.prepare('SELECT * FROM assets WHERE id = ?');
-  const listAssetsStmt = db.prepare('SELECT * FROM assets WHERE campaign_id = ? ORDER BY rowid');
-  const updateAssetStatusStmt = db.prepare('UPDATE assets SET status = ? WHERE id = ?');
-
-  const insertRevisionStmt = db.prepare(
-    'INSERT INTO revisions (id, asset_id, created_at, prompt, source, body, url, alt, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-  );
-  const listRevisionsStmt = db.prepare('SELECT * FROM revisions WHERE asset_id = ? ORDER BY position');
-  const nextPositionStmt = db.prepare(
-    'SELECT COALESCE(MAX(position), -1) + 1 AS next FROM revisions WHERE asset_id = ?'
-  );
-
-  const insertChunkStmt = db.prepare(
-    'INSERT INTO brand_chunks (id, brand_id, source, ref, text, embedding) VALUES (?, ?, ?, ?, ?, ?)'
-  );
-  const deleteChunksBySourceStmt = db.prepare('DELETE FROM brand_chunks WHERE brand_id = ? AND source = ?');
-  const listChunksStmt = db.prepare('SELECT * FROM brand_chunks WHERE brand_id = ?');
-  const countChunksStmt = db.prepare('SELECT COUNT(*) AS count FROM brand_chunks WHERE brand_id = ?');
-  const countChunksBySourceStmt = db.prepare(
-    'SELECT COUNT(*) AS count FROM brand_chunks WHERE brand_id = ? AND source = ?'
-  );
-
-  function hydrateAsset(row: AssetRow): Asset {
-    const revisionRows = listRevisionsStmt.all(row.id) as RevisionRow[];
-    const base = { id: row.id, campaignId: row.campaign_id, status: row.status };
-    return row.kind === 'text'
+export function createStore(db: Client) {
+  async function hydrateAsset(row: Row): Promise<Asset> {
+    const id = String(row.id);
+    const kind = String(row.kind) as 'text' | 'image';
+    const { rows: revisionRows } = await db.execute({
+      sql: 'SELECT * FROM revisions WHERE asset_id = ? ORDER BY position',
+      args: [id],
+    });
+    const base = {
+      id,
+      campaignId: String(row.campaign_id),
+      status: String(row.status) as AssetStatus,
+    };
+    return kind === 'text'
       ? {
           ...base,
           kind: 'text',
-          channel: row.channel as TextChannel,
+          channel: String(row.channel) as TextChannel,
           revisions: revisionRows.map(revision => toRevision(revision, 'text') as TextRevision),
         }
       : {
           ...base,
           kind: 'image',
-          channel: row.channel as ImageChannel,
+          channel: String(row.channel) as ImageChannel,
           revisions: revisionRows.map(revision => toRevision(revision, 'image') as ImageRevision),
         };
   }
 
-  function hydrateCampaign(row: CampaignRow): Campaign {
-    const assetRows = listAssetsStmt.all(row.id) as AssetRow[];
+  async function hydrateCampaign(row: Row): Promise<Campaign> {
+    const id = String(row.id);
+    const { rows: assetRows } = await db.execute({
+      sql: 'SELECT * FROM assets WHERE campaign_id = ? ORDER BY rowid',
+      args: [id],
+    });
+    const assets = await Promise.all(assetRows.map(hydrateAsset));
     return {
-      id: row.id,
-      brandId: row.brand_id,
-      prompt: row.prompt,
-      styleId: row.style_id,
-      plan: row.plan_json ? (JSON.parse(row.plan_json) as CampaignPlan) : null,
-      channels: JSON.parse(row.channels) as GeneratableChannel[],
-      status: row.status,
-      assets: assetRows.map(hydrateAsset),
-      createdAt: row.created_at,
+      ...toCampaignSummary(row),
+      assets,
     };
   }
 
-  const insertCampaignTx = db.transaction((campaign: Campaign, styleText: string | null) => {
-    insertCampaignStmt.run(
-      campaign.id,
-      campaign.brandId,
-      campaign.prompt,
-      campaign.styleId,
-      styleText,
-      campaign.plan ? JSON.stringify(campaign.plan) : null,
-      JSON.stringify(campaign.channels),
-      campaign.status,
-      campaign.createdAt
-    );
-    for (const asset of campaign.assets) {
-      insertAssetStmt.run(asset.id, campaign.id, asset.kind, asset.channel, asset.status);
-    }
-  });
-
-  const replaceChunksTx = db.transaction(
-    (brandId: string, source: ChunkSource, chunks: { ref: string | null; text: string; embedding: Float32Array }[]) => {
-      deleteChunksBySourceStmt.run(brandId, source);
-      for (const chunk of chunks) {
-        insertChunkStmt.run(randomUUID(), brandId, source, chunk.ref, chunk.text, Buffer.from(chunk.embedding.buffer));
-      }
-    }
-  );
-
   return {
-    seedDefaultBrand(): Brand {
-      const { count } = countBrandsStmt.get() as { count: number };
+    async seedDefaultBrand(): Promise<Brand> {
+      const { rows } = await db.execute('SELECT COUNT(*) AS count FROM brands');
+      const count = Number(rows[0]?.count ?? 0);
       if (count === 0) {
-        insertBrandStmt.run(
-          DEFAULT_BRAND.id,
-          DEFAULT_BRAND.name,
-          DEFAULT_BRAND.tagline,
-          DEFAULT_BRAND.writingStyle,
-          DEFAULT_BRAND.references,
-          new Date().toISOString()
-        );
+        await db.execute({
+          sql: 'INSERT INTO brands (id, name, tagline, writing_style, references_text, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          args: [
+            DEFAULT_BRAND.id,
+            DEFAULT_BRAND.name,
+            DEFAULT_BRAND.tagline,
+            DEFAULT_BRAND.writingStyle,
+            DEFAULT_BRAND.references,
+            new Date().toISOString(),
+          ],
+        });
       }
-      return this.listBrands()[0]!;
+      const brands = await this.listBrands();
+      return brands[0]!;
     },
 
-    listBrands(): Brand[] {
-      return (listBrandsStmt.all() as BrandRow[]).map(toBrand);
+    async listBrands(): Promise<Brand[]> {
+      const { rows } = await db.execute('SELECT * FROM brands ORDER BY created_at');
+      return rows.map(toBrand);
     },
 
-    getBrand(id: string): Brand | null {
-      const row = getBrandStmt.get(id) as BrandRow | undefined;
-      return row ? toBrand(row) : null;
+    async getBrand(id: string): Promise<Brand | null> {
+      const { rows } = await db.execute({ sql: 'SELECT * FROM brands WHERE id = ?', args: [id] });
+      return rows[0] ? toBrand(rows[0]) : null;
     },
 
-    createBrand(input: CreateBrandRequest): Brand {
+    async createBrand(input: CreateBrandRequest): Promise<Brand> {
       const brand: Brand = { id: randomUUID(), ...input };
-      insertBrandStmt.run(
-        brand.id,
-        brand.name,
-        brand.tagline,
-        brand.writingStyle,
-        brand.references,
-        new Date().toISOString()
-      );
+      await db.execute({
+        sql: 'INSERT INTO brands (id, name, tagline, writing_style, references_text, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        args: [
+          brand.id,
+          brand.name,
+          brand.tagline,
+          brand.writingStyle,
+          brand.references,
+          new Date().toISOString(),
+        ],
+      });
       return brand;
     },
 
-    updateBrand(id: string, input: UpdateBrandRequest): Brand | null {
-      const result = updateBrandStmt.run(input.name, input.tagline, input.writingStyle, input.references, id);
-      return result.changes > 0 ? { id, ...input } : null;
+    async updateBrand(id: string, input: UpdateBrandRequest): Promise<Brand | null> {
+      const result = await db.execute({
+        sql: 'UPDATE brands SET name = ?, tagline = ?, writing_style = ?, references_text = ? WHERE id = ?',
+        args: [input.name, input.tagline, input.writingStyle, input.references, id],
+      });
+      return result.rowsAffected > 0 ? { id, ...input } : null;
     },
 
-    deleteBrand(id: string): 'deleted' | 'not_found' | 'last_brand' {
-      if (!getBrandStmt.get(id)) return 'not_found';
-      const { count } = countBrandsStmt.get() as { count: number };
-      if (count <= 1) return 'last_brand';
-      deleteBrandStmt.run(id);
+    async deleteBrand(id: string): Promise<'deleted' | 'not_found' | 'last_brand'> {
+      const { rows: existing } = await db.execute({ sql: 'SELECT id FROM brands WHERE id = ?', args: [id] });
+      if (existing.length === 0) return 'not_found';
+      const { rows } = await db.execute('SELECT COUNT(*) AS count FROM brands');
+      if (Number(rows[0]?.count ?? 0) <= 1) return 'last_brand';
+      await db.execute({ sql: 'DELETE FROM brands WHERE id = ?', args: [id] });
       return 'deleted';
     },
 
-    insertCampaign(campaign: Campaign, styleText: string | null) {
-      insertCampaignTx(campaign, styleText);
-    },
-
-    setCampaignStatus(id: string, status: CampaignStatus) {
-      setCampaignStatusStmt.run(status, id);
-    },
-
-    setCampaignPlan(id: string, plan: CampaignPlan) {
-      setCampaignPlanStmt.run(JSON.stringify(plan), id);
-    },
-
-    updateAssetStatus(id: string, status: AssetStatus) {
-      updateAssetStatusStmt.run(status, id);
-    },
-
-    failInFlightAssets(campaignId: string) {
-      db.prepare(
-        "UPDATE assets SET status = 'failed' WHERE campaign_id = ? AND status IN ('pending','generating')"
-      ).run(campaignId);
-    },
-
-    reconcileStuckStatuses() {
-      db.prepare("UPDATE assets SET status = 'failed' WHERE status IN ('pending','generating')").run();
-      db.prepare("UPDATE campaigns SET status = 'failed' WHERE status = 'generating'").run();
-    },
-
-    appendRevision(assetId: string, revision: TextRevision | ImageRevision): Asset {
-      const { next } = nextPositionStmt.get(assetId) as { next: number };
-      insertRevisionStmt.run(
-        revision.id,
-        assetId,
-        revision.createdAt,
-        revision.prompt,
-        revision.source,
-        'body' in revision ? revision.body : null,
-        'url' in revision ? revision.url : null,
-        'alt' in revision ? revision.alt : null,
-        next
+    async insertCampaign(campaign: Campaign, styleText: string | null): Promise<void> {
+      await db.batch(
+        [
+          {
+            sql: 'INSERT INTO campaigns (id, brand_id, prompt, style_id, style_text, plan_json, channels, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            args: [
+              campaign.id,
+              campaign.brandId,
+              campaign.prompt,
+              campaign.styleId,
+              styleText,
+              campaign.plan ? JSON.stringify(campaign.plan) : null,
+              JSON.stringify(campaign.channels),
+              campaign.status,
+              campaign.createdAt,
+            ],
+          },
+          ...campaign.assets.map(asset => ({
+            sql: 'INSERT INTO assets (id, campaign_id, kind, channel, status) VALUES (?, ?, ?, ?, ?)',
+            args: [asset.id, campaign.id, asset.kind, asset.channel, asset.status],
+          })),
+        ],
+        'write'
       );
-      return hydrateAsset(getAssetStmt.get(assetId) as AssetRow);
     },
 
-    listCampaigns(brandId: string, query?: string): CampaignSummary[] {
-      const rows = query
-        ? (db
-            .prepare('SELECT * FROM campaigns WHERE brand_id = ? AND prompt LIKE ? ORDER BY created_at DESC')
-            .all(brandId, `%${query}%`) as CampaignRow[])
-        : (listCampaignsStmt.all(brandId) as CampaignRow[]);
-      return rows.map(row => {
-        const { assets: _assets, ...summary } = hydrateCampaign(row);
-        return summary;
+    async setCampaignStatus(id: string, status: CampaignStatus): Promise<void> {
+      await db.execute({ sql: 'UPDATE campaigns SET status = ? WHERE id = ?', args: [status, id] });
+    },
+
+    async setCampaignPlan(id: string, plan: CampaignPlan): Promise<void> {
+      await db.execute({
+        sql: 'UPDATE campaigns SET plan_json = ? WHERE id = ?',
+        args: [JSON.stringify(plan), id],
       });
     },
 
-    listImageUrlsForCampaign(campaignId: string): string[] {
-      const rows = db
-        .prepare(
-          'SELECT r.url AS url FROM revisions r JOIN assets a ON a.id = r.asset_id WHERE a.campaign_id = ? AND r.url IS NOT NULL'
-        )
-        .all(campaignId) as { url: string }[];
-      return rows.map(r => r.url);
+    async updateAssetStatus(id: string, status: AssetStatus): Promise<void> {
+      await db.execute({ sql: 'UPDATE assets SET status = ? WHERE id = ?', args: [status, id] });
     },
 
-    listImageUrlsForBrand(brandId: string): string[] {
-      const rows = db
-        .prepare(
-          'SELECT r.url AS url FROM revisions r JOIN assets a ON a.id = r.asset_id JOIN campaigns c ON c.id = a.campaign_id WHERE c.brand_id = ? AND r.url IS NOT NULL'
-        )
-        .all(brandId) as { url: string }[];
-      return rows.map(r => r.url);
+    async failInFlightAssets(campaignId: string): Promise<void> {
+      await db.execute({
+        sql: "UPDATE assets SET status = 'failed' WHERE campaign_id = ? AND status IN ('pending','generating')",
+        args: [campaignId],
+      });
     },
 
-    deleteCampaign(campaignId: string): boolean {
-      const result = db.prepare('DELETE FROM campaigns WHERE id = ?').run(campaignId);
-      return result.changes > 0;
+    async reconcileStuckStatuses(): Promise<void> {
+      await db.batch(
+        [
+          "UPDATE assets SET status = 'failed' WHERE status IN ('pending','generating')",
+          "UPDATE campaigns SET status = 'failed' WHERE status = 'generating'",
+        ],
+        'write'
+      );
     },
 
-    getRevision(
+    async appendRevision(assetId: string, revision: TextRevision | ImageRevision): Promise<Asset> {
+      const { rows } = await db.execute({
+        sql: 'SELECT COALESCE(MAX(position), -1) + 1 AS next FROM revisions WHERE asset_id = ?',
+        args: [assetId],
+      });
+      const next = Number(rows[0]?.next ?? 0);
+      await db.execute({
+        sql: 'INSERT INTO revisions (id, asset_id, created_at, prompt, source, body, url, alt, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        args: [
+          revision.id,
+          assetId,
+          revision.createdAt,
+          revision.prompt,
+          revision.source,
+          'body' in revision ? revision.body : null,
+          'url' in revision ? revision.url : null,
+          'alt' in revision ? revision.alt : null,
+          next,
+        ],
+      });
+      const { rows: assetRows } = await db.execute({ sql: 'SELECT * FROM assets WHERE id = ?', args: [assetId] });
+      return hydrateAsset(assetRows[0]!);
+    },
+
+    async listCampaigns(brandId: string, query?: string): Promise<CampaignSummary[]> {
+      const { rows } = query
+        ? await db.execute({
+            sql: 'SELECT * FROM campaigns WHERE brand_id = ? AND prompt LIKE ? ORDER BY created_at DESC',
+            args: [brandId, `%${query}%`],
+          })
+        : await db.execute({
+            sql: 'SELECT * FROM campaigns WHERE brand_id = ? ORDER BY created_at DESC',
+            args: [brandId],
+          });
+      return rows.map(toCampaignSummary);
+    },
+
+    async listImageUrlsForCampaign(campaignId: string): Promise<string[]> {
+      const { rows } = await db.execute({
+        sql: 'SELECT r.url AS url FROM revisions r JOIN assets a ON a.id = r.asset_id WHERE a.campaign_id = ? AND r.url IS NOT NULL',
+        args: [campaignId],
+      });
+      return rows.map(r => String(r.url));
+    },
+
+    async listImageUrlsForBrand(brandId: string): Promise<string[]> {
+      const { rows } = await db.execute({
+        sql: 'SELECT r.url AS url FROM revisions r JOIN assets a ON a.id = r.asset_id JOIN campaigns c ON c.id = a.campaign_id WHERE c.brand_id = ? AND r.url IS NOT NULL',
+        args: [brandId],
+      });
+      return rows.map(r => String(r.url));
+    },
+
+    async deleteCampaign(campaignId: string): Promise<boolean> {
+      const result = await db.execute({ sql: 'DELETE FROM campaigns WHERE id = ?', args: [campaignId] });
+      return result.rowsAffected > 0;
+    },
+
+    async getRevision(
       assetId: string,
       revisionId: string
-    ): ((TextRevision | ImageRevision) & { kind: 'text' | 'image' }) | null {
-      const assetRow = getAssetStmt.get(assetId) as AssetRow | undefined;
+    ): Promise<((TextRevision | ImageRevision) & { kind: 'text' | 'image' }) | null> {
+      const { rows: assetRows } = await db.execute({ sql: 'SELECT * FROM assets WHERE id = ?', args: [assetId] });
+      const assetRow = assetRows[0];
       if (!assetRow) return null;
-      const row = db.prepare('SELECT * FROM revisions WHERE id = ? AND asset_id = ?').get(revisionId, assetId) as
-        RevisionRow | undefined;
+      const { rows: revRows } = await db.execute({
+        sql: 'SELECT * FROM revisions WHERE id = ? AND asset_id = ?',
+        args: [revisionId, assetId],
+      });
+      const row = revRows[0];
       if (!row) return null;
-      return { ...toRevision(row, assetRow.kind), kind: assetRow.kind };
+      const kind = String(assetRow.kind) as 'text' | 'image';
+      return { ...toRevision(row, kind), kind };
     },
 
-    getCampaign(id: string): Campaign | null {
-      const row = getCampaignStmt.get(id) as CampaignRow | undefined;
-      return row ? hydrateCampaign(row) : null;
+    async getCampaign(id: string): Promise<Campaign | null> {
+      const { rows } = await db.execute({ sql: 'SELECT * FROM campaigns WHERE id = ?', args: [id] });
+      return rows[0] ? hydrateCampaign(rows[0]) : null;
     },
 
-    getAssetContext(assetId: string): AssetContext | null {
-      const assetRow = getAssetStmt.get(assetId) as AssetRow | undefined;
+    async getAssetContext(assetId: string): Promise<AssetContext | null> {
+      const { rows: assetRows } = await db.execute({ sql: 'SELECT * FROM assets WHERE id = ?', args: [assetId] });
+      const assetRow = assetRows[0];
       if (!assetRow) return null;
-      const campaignRow = getCampaignStmt.get(assetRow.campaign_id) as CampaignRow;
-      const brandRow = getBrandStmt.get(campaignRow.brand_id) as BrandRow;
+      const { rows: campaignRows } = await db.execute({
+        sql: 'SELECT * FROM campaigns WHERE id = ?',
+        args: [String(assetRow.campaign_id)],
+      });
+      const campaignRow = campaignRows[0]!;
+      const { rows: brandRows } = await db.execute({
+        sql: 'SELECT * FROM brands WHERE id = ?',
+        args: [String(campaignRow.brand_id)],
+      });
+      const brandRow = brandRows[0]!;
       return {
-        asset: hydrateAsset(assetRow),
+        asset: await hydrateAsset(assetRow),
         campaign: {
-          id: campaignRow.id,
-          prompt: campaignRow.prompt,
-          styleId: campaignRow.style_id,
-          styleText: campaignRow.style_text,
-          plan: campaignRow.plan_json ? (JSON.parse(campaignRow.plan_json) as CampaignPlan) : null,
+          id: String(campaignRow.id),
+          prompt: String(campaignRow.prompt),
+          styleId: campaignRow.style_id === null ? null : (String(campaignRow.style_id) as StyleId),
+          styleText: campaignRow.style_text === null ? null : String(campaignRow.style_text),
+          plan: campaignRow.plan_json ? (JSON.parse(String(campaignRow.plan_json)) as CampaignPlan) : null,
         },
         brand: toBrand(brandRow),
       };
     },
 
-    replaceChunks(
+    async replaceChunks(
       brandId: string,
       source: ChunkSource,
       chunks: { ref: string | null; text: string; embedding: Float32Array }[]
-    ) {
-      replaceChunksTx(brandId, source, chunks);
+    ): Promise<void> {
+      await db.batch(
+        [
+          {
+            sql: 'DELETE FROM brand_chunks WHERE brand_id = ? AND source = ?',
+            args: [brandId, source],
+          },
+          ...chunks.map(chunk => ({
+            sql: 'INSERT INTO brand_chunks (id, brand_id, source, ref, text, embedding) VALUES (?, ?, ?, ?, ?, ?)',
+            args: [randomUUID(), brandId, source, chunk.ref, chunk.text, toBlobBytes(chunk.embedding)],
+          })),
+        ],
+        'write'
+      );
     },
 
-    appendChunk(brandId: string, source: ChunkSource, ref: string | null, text: string, embedding: Float32Array) {
-      insertChunkStmt.run(randomUUID(), brandId, source, ref, text, Buffer.from(embedding.buffer));
+    async appendChunk(
+      brandId: string,
+      source: ChunkSource,
+      ref: string | null,
+      text: string,
+      embedding: Float32Array
+    ): Promise<void> {
+      await db.execute({
+        sql: 'INSERT INTO brand_chunks (id, brand_id, source, ref, text, embedding) VALUES (?, ?, ?, ?, ?, ?)',
+        args: [randomUUID(), brandId, source, ref, text, toBlobBytes(embedding)],
+      });
     },
 
-    appendChunkIfUnderCap(
+    async appendChunkIfUnderCap(
       brandId: string,
       source: ChunkSource,
       ref: string | null,
       text: string,
       embedding: Float32Array,
       cap: number
-    ): boolean {
-      const tx = db.transaction(() => {
-        const { count } = countChunksBySourceStmt.get(brandId, source) as { count: number };
-        if (count >= cap) return false;
-        insertChunkStmt.run(randomUUID(), brandId, source, ref, text, Buffer.from(embedding.buffer));
-        return true;
+    ): Promise<boolean> {
+      const result = await db.execute({
+        sql: `INSERT INTO brand_chunks (id, brand_id, source, ref, text, embedding)
+              SELECT ?, ?, ?, ?, ?, ?
+              WHERE (SELECT COUNT(*) FROM brand_chunks WHERE brand_id = ? AND source = ?) < ?`,
+        args: [randomUUID(), brandId, source, ref, text, toBlobBytes(embedding), brandId, source, cap],
       });
-      return tx();
+      return result.rowsAffected > 0;
     },
 
-    listChunks(brandId: string): BrandChunk[] {
-      return (
-        listChunksStmt.all(brandId) as {
-          id: string;
-          source: ChunkSource;
-          ref: string | null;
-          text: string;
-          embedding: Buffer;
-        }[]
-      ).map(row => ({ ...row, embedding: toEmbedding(row.embedding) }));
+    async listChunks(brandId: string): Promise<BrandChunk[]> {
+      const { rows } = await db.execute({
+        sql: 'SELECT * FROM brand_chunks WHERE brand_id = ?',
+        args: [brandId],
+      });
+      return rows.map(row => ({
+        id: String(row.id),
+        source: String(row.source) as ChunkSource,
+        ref: row.ref === null ? null : String(row.ref),
+        text: String(row.text),
+        embedding: toEmbedding(row.embedding),
+      }));
     },
 
-    countChunks(brandId: string, source?: ChunkSource): number {
-      const row = source
-        ? (countChunksBySourceStmt.get(brandId, source) as { count: number })
-        : (countChunksStmt.get(brandId) as { count: number });
-      return row.count;
+    async countChunks(brandId: string, source?: ChunkSource): Promise<number> {
+      const { rows } = source
+        ? await db.execute({
+            sql: 'SELECT COUNT(*) AS count FROM brand_chunks WHERE brand_id = ? AND source = ?',
+            args: [brandId, source],
+          })
+        : await db.execute({
+            sql: 'SELECT COUNT(*) AS count FROM brand_chunks WHERE brand_id = ?',
+            args: [brandId],
+          });
+      return Number(rows[0]?.count ?? 0);
     },
   };
 }

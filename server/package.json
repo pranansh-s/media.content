@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": "./src/export.ts"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "node --import tsx src/index.ts",
@@ -12,6 +15,7 @@
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.8",
+    "@libsql/client": "^0.18.0",
     "ai": "^7.0.15",
     "better-sqlite3": "^12.11.1",
     "cors": "^2.8.6",

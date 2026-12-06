@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import Database from 'better-sqlite3';
+import { createClient, type Client } from '@libsql/client';
 
 export const DEFAULT_DB_PATH = join(process.cwd(), 'data', 'media-content.db');
 
@@ -57,15 +57,32 @@ CREATE INDEX IF NOT EXISTS idx_revisions_asset ON revisions(asset_id, position);
 CREATE INDEX IF NOT EXISTS idx_brand_chunks_brand ON brand_chunks(brand_id);
 `;
 
-export function openDatabase(path: string = DEFAULT_DB_PATH): Database.Database {
-  if (path !== ':memory:') {
-    mkdirSync(dirname(path), { recursive: true });
+function resolveDbUrl(pathOrUrl?: string): string {
+  if (pathOrUrl === ':memory:') return ':memory:';
+  const configured = pathOrUrl ?? process.env.TURSO_DATABASE_URL;
+  if (configured) {
+    if (configured.startsWith('file:')) {
+      mkdirSync(dirname(configured.slice('file:'.length)), { recursive: true });
+    }
+    return configured;
   }
-  const db = new Database(path);
-  if (path !== ':memory:') {
-    db.pragma('journal_mode = WAL');
+  if (process.env.VERCEL === '1') {
+    throw new Error('TURSO_DATABASE_URL is not set — add it to your Vercel project environment variables');
   }
-  db.pragma('foreign_keys = ON');
-  db.exec(SCHEMA);
-  return db;
+  const filePath = process.env.DB_PATH || DEFAULT_DB_PATH;
+  mkdirSync(dirname(filePath), { recursive: true });
+  return `file:${filePath}`;
+}
+
+export function openDatabase(pathOrUrl?: string, authToken: string | undefined = process.env.TURSO_AUTH_TOKEN): Client {
+  const url = resolveDbUrl(pathOrUrl);
+  return createClient({
+    url,
+    ...(authToken && !url.startsWith('file:') && url !== ':memory:' ? { authToken } : {}),
+  });
+}
+
+export async function ensureSchema(db: Client): Promise<void> {
+  await db.execute('PRAGMA foreign_keys = ON');
+  await db.executeMultiple(SCHEMA);
 }
