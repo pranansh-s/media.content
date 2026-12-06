@@ -8,7 +8,6 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "start": "node --import tsx src/index.ts",
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test": "vitest run"
@@ -17,7 +16,6 @@
     "@ai-sdk/google": "^4.0.8",
     "@libsql/client": "^0.18.0",
     "ai": "^7.0.15",
-    "better-sqlite3": "^12.11.1",
     "cors": "^2.8.6",
     "express": "^5.2.1",
     "helmet": "^8.2.0",
@@ -25,7 +23,6 @@
   },
   "devDependencies": {
     "@media-content/shared": "workspace:*",
-    "@types/better-sqlite3": "^7.6.13",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^26.1.0",

@@ -86,7 +86,10 @@ PORT=4000
 ```
 NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=   # required
 CLERK_SECRET_KEY=                    # required
-API_URL=http://localhost:4000
+GOOGLE_GENERATIVE_AI_API_KEY=        # required (used by /api/*)
+GEMINI_TEXT_MODEL=gemini-3.1-flash-lite
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+GEMINI_CONCURRENCY=2
 ```
 
 Then let Turbo run both apps:

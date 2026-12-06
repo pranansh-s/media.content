@@ -57,21 +57,25 @@ CREATE INDEX IF NOT EXISTS idx_revisions_asset ON revisions(asset_id, position);
 CREATE INDEX IF NOT EXISTS idx_brand_chunks_brand ON brand_chunks(brand_id);
 `;
 
-function resolveDbUrl(pathOrUrl?: string): string {
+function toLibsqlUrl(pathOrUrl: string): string {
   if (pathOrUrl === ':memory:') return ':memory:';
-  const configured = pathOrUrl ?? process.env.TURSO_DATABASE_URL;
-  if (configured) {
-    if (configured.startsWith('file:')) {
-      mkdirSync(dirname(configured.slice('file:'.length)), { recursive: true });
+  if (/^(file|libsql|https?|wss?):/i.test(pathOrUrl)) {
+    if (pathOrUrl.startsWith('file:')) {
+      mkdirSync(dirname(pathOrUrl.slice('file:'.length)), { recursive: true });
     }
-    return configured;
+    return pathOrUrl;
   }
+  mkdirSync(dirname(pathOrUrl), { recursive: true });
+  return `file:${pathOrUrl}`;
+}
+
+function resolveDbUrl(pathOrUrl?: string): string {
+  if (pathOrUrl) return toLibsqlUrl(pathOrUrl);
+  if (process.env.TURSO_DATABASE_URL) return toLibsqlUrl(process.env.TURSO_DATABASE_URL);
   if (process.env.VERCEL === '1') {
     throw new Error('TURSO_DATABASE_URL is not set — add it to your Vercel project environment variables');
   }
-  const filePath = process.env.DB_PATH || DEFAULT_DB_PATH;
-  mkdirSync(dirname(filePath), { recursive: true });
-  return `file:${filePath}`;
+  return toLibsqlUrl(process.env.DB_PATH || DEFAULT_DB_PATH);
 }
 
 export function openDatabase(pathOrUrl?: string, authToken: string | undefined = process.env.TURSO_AUTH_TOKEN): Client {

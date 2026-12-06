@@ -1,5 +1,5 @@
 import { createApp } from './app';
-import { DEFAULT_DB_PATH, openDatabase } from './db/database';
+import { openDatabase } from './db/database';
 import { GeminiProvider } from './providers/gemini-provider';
 
 export { createApp, type AppOptions } from './app';
@@ -21,7 +21,7 @@ export function createConfiguredApp(options: { imageDir?: string } = {}) {
         throw new Error('Image generation is on the roadmap and not available yet');
       },
     },
-    db: openDatabase(process.env.TURSO_DATABASE_URL || process.env.DB_PATH || DEFAULT_DB_PATH),
+    db: openDatabase(),
     imageDir: options.imageDir,
   });
 }
