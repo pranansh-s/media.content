@@ -1,3 +1,4 @@
+import { ClerkProvider } from '@clerk/nextjs';
 import { Atkinson_Hyperlegible, Bricolage_Grotesque, IBM_Plex_Mono } from 'next/font/google';
 
 import { Providers } from '@/components/providers';
@@ -46,7 +47,9 @@ export default function RootLayout({
       className={`${bricolage.variable} ${atkinson.variable} ${plexMono.variable}`}
     >
       <body className="flex min-h-full flex-col" suppressHydrationWarning>
-        <Providers>{children}</Providers>
+        <ClerkProvider signInUrl="/sign-in" signUpUrl="/sign-up">
+          <Providers>{children}</Providers>
+        </ClerkProvider>
       </body>
     </html>
   );
