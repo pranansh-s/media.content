@@ -45,7 +45,7 @@ export default function RootLayout({
       suppressHydrationWarning
       className={`${bricolage.variable} ${atkinson.variable} ${plexMono.variable}`}
     >
-      <body className="flex min-h-full flex-col">
+      <body className="flex min-h-full flex-col" suppressHydrationWarning>
         <Providers>{children}</Providers>
       </body>
     </html>

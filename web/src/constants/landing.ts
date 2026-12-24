@@ -87,18 +87,40 @@ export const AUDIENCE = {
     {
       role: 'Founder',
       caption: 'Shipping v1 tonight, drafting the launch tweet at midnight.',
+      image: {
+        src: '/images/persona-founder.webp',
+        alt: 'Ship tonight, tweet in minutes: a brief filed turning into X/Twitter, LinkedIn, and Reddit drafts',
+        width: 960,
+        height: 720,
+      },
     },
     {
       role: 'Engineer running the launch',
       caption: 'Wrote the release notes, now needs a LinkedIn post and a launch tweet.',
+      image: {
+        src: '/images/persona-engineer.webp',
+        alt: 'Write it once, post it everywhere: v2 release notes turning into X/Twitter and LinkedIn posts',
+        width: 960,
+        height: 720,
+      },
     },
     {
       role: 'Two-person team',
       caption: 'No comms desk, no PR retainer, still needs to sound like a company.',
+      image: {
+        src: '/images/persona-team.webp',
+        alt: 'Two people, sounds like a company: one brand voice across X/Twitter, LinkedIn, Reddit, Dev.to, Medium, and GitHub',
+        width: 960,
+        height: 720,
+      },
     },
   ],
-  personaPlaceholder: '[ infographic ]',
-  comparisonPlaceholder: '[ before / after ]',
+  comparison: {
+    src: '/images/before-after.webp',
+    alt: 'Before and after comparison: one half-written tweet and blank drafts turning into five finished drafts across X/Twitter, LinkedIn, GitHub release notes, Dev.to, and Reddit',
+    width: 1200,
+    height: 960,
+  },
   specCard: {
     readers: ['founder shipping v1', 'engineer running the launch', 'two-person team, no comms desk'],
     madeToLabel: 'made to:',

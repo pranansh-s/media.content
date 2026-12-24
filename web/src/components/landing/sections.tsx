@@ -1,3 +1,4 @@
+import Image from 'next/image';
 import Link from 'next/link';
 
 import { Wire } from '@/components/ui/wire';
@@ -97,8 +98,15 @@ export function Audience() {
       <div className="mt-12 grid gap-6 md:grid-cols-3">
         {AUDIENCE.personas.map(persona => (
           <div key={persona.role}>
-            <div className="border-border bg-surface flex aspect-[4/3] items-center justify-center rounded-lg border border-dashed">
-              <span className="text-faint font-mono text-xs">{AUDIENCE.personaPlaceholder}</span>
+            <div className="overflow-hidden rounded-lg">
+              <Image
+                src={persona.image.src}
+                alt={persona.image.alt}
+                width={persona.image.width}
+                height={persona.image.height}
+                sizes="(max-width: 767px) 100vw, (max-width: 1152px) 33vw, 368px"
+                className="aspect-[4/3] h-auto w-full object-cover"
+              />
             </div>
             <h3 className="font-display mt-4 text-lg font-bold">{persona.role}</h3>
             <p className="text-muted mt-2 text-sm leading-relaxed">{persona.caption}</p>
@@ -106,22 +114,41 @@ export function Audience() {
         ))}
       </div>
 
-      <div className="mt-10 grid gap-6 lg:grid-cols-[1.6fr_1fr]">
-        <div className="border-border bg-surface flex min-h-[220px] items-center justify-center rounded-lg border border-dashed p-6">
-          <span className="text-faint font-mono text-xs tracking-widest uppercase">
-            {AUDIENCE.comparisonPlaceholder}
-          </span>
+      <div className="mt-10 grid gap-6 lg:grid-cols-[1.45fr_1fr]">
+        <div className="overflow-hidden rounded-lg">
+          <Image
+            src={AUDIENCE.comparison.src}
+            alt={AUDIENCE.comparison.alt}
+            width={AUDIENCE.comparison.width}
+            height={AUDIENCE.comparison.height}
+            sizes="(max-width: 1023px) 100vw, 660px"
+            className="h-auto w-full"
+          />
         </div>
-        <div className="border-border bg-surface text-muted rounded-lg border p-5 font-mono text-xs leading-loose">
-          {AUDIENCE.specCard.readers.map(reader => (
-            <p key={reader}>
-              <span className="text-faint">reader:</span> {reader}
+        <div className="border-border bg-surface text-muted flex flex-col justify-between gap-6 rounded-lg border p-6 font-mono text-sm leading-relaxed sm:p-8">
+          <div className="space-y-4">
+            <p className="text-accent text-xs tracking-widest uppercase">at a glance</p>
+            <div className="space-y-3">
+              {AUDIENCE.specCard.readers.map(reader => (
+                <p key={reader}>
+                  <span className="text-faint block text-xs">reader:</span>
+                  <span className="text-foreground">{reader}</span>
+                </p>
+              ))}
+            </div>
+          </div>
+          <div className="border-border border-t pt-5">
+            <p>
+              <span className="text-faint block text-xs">{AUDIENCE.specCard.madeToLabel}</span>
+              <span className="text-accent font-medium">{AUDIENCE.specCard.madeTo}</span>
             </p>
-          ))}
-          <p>
-            <span className="text-faint">{AUDIENCE.specCard.madeToLabel}</span>{' '}
-            <span className="text-accent">{AUDIENCE.specCard.madeTo}</span>
-          </p>
+            <Link
+              href="/studio"
+              className="text-foreground hover:text-accent mt-4 inline-flex items-center text-xs transition-colors"
+            >
+              {HERO.primaryCta} →
+            </Link>
+          </div>
         </div>
       </div>
     </section>
